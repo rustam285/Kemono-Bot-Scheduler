@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import random
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +16,7 @@ from telethon.errors import (
     FloodWaitError,
     SessionPasswordNeededError,
 )
-from telethon.tl.types import Channel
+from telethon.tl.types import Channel, MessageEntityTextUrl
 from telethon.tl.functions.messages import GetScheduledHistoryRequest
 
 from config import TG_API_HASH, TG_API_ID, TG_PROXY, TG_SESSION_PATH
@@ -403,29 +404,61 @@ async def _flood_wait_handler(func, *args, **kwargs):
     raise TelegramError("Failed after FloodWait retries")
 
 
+# Строка-подпись «🐾 метка: имя 🐾» в тексте поста — на неё вешается ссылка на твит.
+# Тот же регэксп продублирован на фронте (PAW_LINE_PATTERN в pages/CreatePost/types.ts) — менять вместе
+PAW_LINE_PATTERN = re.compile(r"^🐾 .+: .+ 🐾[ \t]*$", re.MULTILINE)
+
+
+def _utf16_len(text: str) -> int:
+    # Telegram считает offset/length entities в UTF-16 код-единицах
+    return len(text.encode("utf-16-le")) // 2
+
+
+def build_text_entities(text: str, link_url: Optional[str]) -> tuple[str, Optional[list]]:
+    """Нормализует переводы строк и, если в тексте есть строка «🐾 … 🐾» и задан link_url,
+    возвращает текст + entities с текстовой ссылкой ровно на эту строку.
+    Иначе — (text, None): сообщение уходит как раньше, без markdown-парсинга изменений."""
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not link_url:
+        return text, None
+    matched = PAW_LINE_PATTERN.search(text)
+    if not matched:
+        logger.info("telegram.paw_line_not_found", link_url=link_url)
+        return text, None
+    entity = MessageEntityTextUrl(
+        offset=_utf16_len(text[:matched.start()]),
+        length=_utf16_len(matched.group(0)),
+        url=link_url,
+    )
+    return text, [entity]
+
+
 async def send_scheduled(
     channel: str | int,
     text: str,
     media_files: list[Path],
     schedule_dt: datetime,
+    link_url: Optional[str] = None,
 ) -> list[int]:
+    text, entities = build_text_entities(text, link_url)
     if not media_files:
-        return await _flood_wait_handler(_send_text_scheduled, channel, text, schedule_dt)
+        return await _flood_wait_handler(_send_text_scheduled, channel, text, schedule_dt, entities)
     elif len(media_files) == 1:
-        return await _flood_wait_handler(_send_single_media_scheduled, channel, text, media_files[0], schedule_dt)
+        return await _flood_wait_handler(_send_single_media_scheduled, channel, text, media_files[0], schedule_dt, entities)
     else:
-        return await _flood_wait_handler(_send_album_scheduled, channel, text, media_files, schedule_dt)
+        return await _flood_wait_handler(_send_album_scheduled, channel, text, media_files, schedule_dt, entities)
 
 
 async def _send_text_scheduled(
     channel: str | int,
     text: str,
     schedule_dt: datetime,
+    entities: Optional[list] = None,
 ) -> list[int]:
     async with _client_lock:
         client = _ensure_client()
         entity = await client.get_entity(_normalize_channel_id(channel))
-        msg = await client.send_message(entity, text, schedule=schedule_dt)
+        msg = await client.send_message(entity, text, schedule=schedule_dt, formatting_entities=entities)
         _invalidate_cache(str(channel))
         return [msg.id]
 
@@ -435,6 +468,7 @@ async def _send_single_media_scheduled(
     text: str,
     file: Path,
     schedule_dt: datetime,
+    entities: Optional[list] = None,
 ) -> list[int]:
     async with _client_lock:
         client = _ensure_client()
@@ -446,7 +480,7 @@ async def _send_single_media_scheduled(
             if pct % 10 == 0:
                 logger.info("telegram.upload_progress", current=current, total=total, pct=pct)
 
-        msg = await client.send_file(entity, file, caption=text, schedule=schedule_dt, progress_callback=_progress)
+        msg = await client.send_file(entity, file, caption=text, schedule=schedule_dt, progress_callback=_progress, formatting_entities=entities)
         logger.info("telegram.upload_done", file=str(file), size=total_size)
         _invalidate_cache(str(channel))
         return [msg.id]
@@ -457,6 +491,7 @@ async def _send_album_scheduled(
     text: str,
     files: list[Path],
     schedule_dt: datetime,
+    entities: Optional[list] = None,
 ) -> list[int]:
     async with _client_lock:
         client = _ensure_client()
@@ -467,7 +502,7 @@ async def _send_album_scheduled(
             if pct % 10 == 0:
                 logger.info("telegram.upload_progress", current=current, total=total, pct=pct)
 
-        messages = await client.send_file(entity, files, caption=text, schedule=schedule_dt, progress_callback=_progress)
+        messages = await client.send_file(entity, files, caption=text, schedule=schedule_dt, progress_callback=_progress, formatting_entities=entities)
         logger.info("telegram.upload_done", count=len(files) if isinstance(files, list) else 1)
         _invalidate_cache(str(channel))
         if isinstance(messages, list):

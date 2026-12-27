@@ -27,6 +27,12 @@ class MediaItemResponse(BaseModel):
     original_url: Optional[str] = None
     source_url: Optional[str] = None
     selected: bool = True
+    # Метаданные твита для подписи поста (заполнены только у Twitter-медиа)
+    source_type: Optional[str] = None
+    source_author_name: Optional[str] = None
+    source_screen_name: Optional[str] = None
+    source_post_url: Optional[str] = None
+    variants: list[str] = []
 
 
 class ExtractItemResponse(BaseModel):
@@ -79,6 +85,11 @@ async def extract_endpoint(body: ExtractRequest):
                 original_url=m.original_url,
                 source_url=m.source_url,
                 selected=m.selected,
+                source_type=m.source_type,
+                source_author_name=m.source_author_name,
+                source_screen_name=m.source_screen_name,
+                source_post_url=m.source_post_url,
+                variants=m.variants,
             )
             for m in extract_result.media_items
         ]

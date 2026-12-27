@@ -25,6 +25,7 @@ from services.sync_cache import (
     invalidate_sync_cache,
     set_cached_sync,
 )
+from services.scheduler import resolve_tweet_link
 from services.vk_api import VkApiError, call_method
 from telethon.tl.functions.messages import GetScheduledHistoryRequest
 router = APIRouter(prefix="/scheduled", tags=["scheduled"])
@@ -246,6 +247,11 @@ async def _update_tg_post(post: dict, body: PostUpdate):
             raise HTTPException(400, "Invalid tg_message_ids")
 
     new_text = body.post_text if body.post_text is not None else post.get("post_text", "")
+    # Строка «🐾 … 🐾» остаётся ссылкой на твит и после правки; ссылки нет в БД —
+    # берём из источников поста (для не-Twitter постов вернётся None — ссылки не будет)
+    new_text, tg_entities = telegram_api.build_text_entities(
+        new_text, resolve_tweet_link(None, post.get("source_urls") or [])
+    )
     new_scheduled = body.scheduled_at or post.get("scheduled_at")
 
     try:
@@ -304,16 +310,16 @@ async def _update_tg_post(post: dict, body: PostUpdate):
                 if media_files:
                     if len(media_files) == 1:
                         msg = await client.send_file(
-                            entity, media_files[0], caption=new_text, schedule=schedule_dt
+                            entity, media_files[0], caption=new_text, schedule=schedule_dt, formatting_entities=tg_entities
                         )
                         new_ids = [msg.id]
                     else:
                         msgs = await client.send_file(
-                            entity, media_files, caption=new_text, schedule=schedule_dt
+                            entity, media_files, caption=new_text, schedule=schedule_dt, formatting_entities=tg_entities
                         )
                         new_ids = [m.id for m in msgs] if isinstance(msgs, list) else [msgs.id]
                 else:
-                    msg = await client.send_message(entity, new_text, schedule=schedule_dt)
+                    msg = await client.send_message(entity, new_text, schedule=schedule_dt, formatting_entities=tg_entities)
                     new_ids = [msg.id]
             else:
                 published_msgs = await client.get_messages(entity, ids=tg_message_ids, limit=50)
@@ -337,7 +343,7 @@ async def _update_tg_post(post: dict, body: PostUpdate):
                     raise HTTPException(404, "Message not found in scheduled or published messages")
 
                 for msg in published_msgs:
-                    await client.edit_message(entity, msg.id, new_text)
+                    await client.edit_message(entity, msg.id, new_text, formatting_entities=tg_entities)
                     _log.info("tg_edit.edited_published", msg_id=msg.id)
 
                 new_ids = [m.id for m in published_msgs]

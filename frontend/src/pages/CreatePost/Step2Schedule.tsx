@@ -7,17 +7,12 @@ import { useSettings, usePreview, extractApiError } from "@/api/client";
 import { useToast } from "@/components/ui/use-toast";
 import { X, Plus, Clock, Loader2 } from "lucide-react";
 import type { SourceItem } from "./Step1Sources";
-
-const TYPE_COLORS: Record<string, string> = {
-  art: "text-art",
-  fursuit: "text-fursuit",
-  video: "text-video",
-};
+import type { MediaItem } from "@/components/MediaCard/MediaCard";
 
 interface Step2Props {
   sources: SourceItem[];
   localFiles: File[];
-  postType: string;
+  getMediaMap: () => Map<string, MediaItem>;
   startDate: string;
   timeSlots: string[];
   timezone: string;
@@ -40,7 +35,7 @@ const TIMEZONES = [
 ];
 
 function Step2Schedule({
-  sources, localFiles, postType, startDate, timeSlots, timezone,
+  sources, localFiles, getMediaMap, startDate, timeSlots, timezone,
   sessionKey, platform, onStartDateChange, onTimeSlotsChange, onTimezoneChange,
   onSessionKeyChange, onPreviewResult, onBack, onNext,
 }: Step2Props) {
@@ -64,6 +59,7 @@ function Step2Schedule({
   }, [settings]);
 
   const handlePreview = async () => {
+    const mediaMap = getMediaMap();
     const ungrouped: typeof sources = [];
     const groups = new Map<number, typeof sources>();
 
@@ -76,30 +72,37 @@ function Step2Schedule({
       }
     }
 
-    const postGroups: { source_urls: string[]; media_item_ids: string[] }[] = [];
+    const postGroups: { source_urls: string[]; media_item_ids: string[]; media_items: MediaItem[] }[] = [];
 
     for (const s of ungrouped) {
+      const ids = s.mediaItems.filter((m) => m.selected).map((m) => m.id);
       postGroups.push({
         source_urls: [s.url],
-        media_item_ids: s.mediaItems.filter((m) => m.selected).map((m) => m.id),
+        media_item_ids: ids,
+        media_items: ids.map((id) => mediaMap.get(id)).filter(Boolean) as MediaItem[],
       });
     }
 
     for (const [, group] of groups) {
+      const ids = group.flatMap((s) => s.mediaItems.filter((m) => m.selected).map((m) => m.id));
       postGroups.push({
         source_urls: group.map((s) => s.url),
-        media_item_ids: group.flatMap((s) => s.mediaItems.filter((m) => m.selected).map((m) => m.id)),
+        media_item_ids: ids,
+        media_items: ids.map((id) => mediaMap.get(id)).filter(Boolean) as MediaItem[],
       });
     }
 
     if (localFiles.length > 0 && postGroups.length > 0) {
       const localIds = localFiles.map((_, i) => `local_${i}`);
       postGroups[0].media_item_ids.push(...localIds);
+      postGroups[0].media_items.push(...localIds.map((id) => mediaMap.get(id)).filter(Boolean) as MediaItem[]);
       postGroups[0].source_urls.push(...localFiles.map((f) => `local:${f.name}`));
     } else if (localFiles.length > 0) {
+      const localIds = localFiles.map((_, i) => `local_${i}`);
       postGroups.push({
         source_urls: localFiles.map((f) => `local:${f.name}`),
-        media_item_ids: localFiles.map((_, i) => `local_${i}`),
+        media_item_ids: localIds,
+        media_items: localIds.map((id) => mediaMap.get(id)).filter(Boolean) as MediaItem[],
       });
     }
 
@@ -111,7 +114,6 @@ function Step2Schedule({
     try {
       const result = await preview.mutateAsync({
         post_groups: postGroups,
-        post_type: postType,
         start_date: startDate,
         time_slots: timeSlots,
         timezone,
@@ -153,7 +155,7 @@ function Step2Schedule({
         </p>
       </div>
 
-      <div className={`grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6 icon-${postType}`}>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6">
         <div className="space-y-2">
           <Label>Дата начала</Label>
           <Input
@@ -183,7 +185,7 @@ function Step2Schedule({
         <div className="flex flex-wrap gap-2">
           {timeSlots.map((slot) => (
             <div key={slot} className="flex items-center gap-1 bg-secondary rounded-md px-3 py-1.5 text-sm">
-              <Clock className={`w-3.5 h-3.5 ${TYPE_COLORS[postType] || "text-accent"}`} />
+              <Clock className="w-3.5 h-3.5 text-accent" />
               {slot}
               {timeSlots.length > 1 && (
                 <button onClick={() => removeSlot(slot)} className="ml-1 text-muted-foreground hover:text-red-400">

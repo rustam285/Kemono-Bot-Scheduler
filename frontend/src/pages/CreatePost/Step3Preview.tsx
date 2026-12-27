@@ -1,19 +1,11 @@
 import { useState, useCallback } from "react";
 import { Button } from "@/components/ui/button";
 import { PostCard } from "@/components/PostCard/PostCard";
-import { usePublish, useTaskStatus, useCancelTask, useSettings, extractApiError } from "@/api/client";
+import { usePublish, usePostTexts, useTaskStatus, useCancelTask, useSettings, extractApiError } from "@/api/client";
 import { useToast } from "@/components/ui/use-toast";
 import { Loader2, CheckCircle, XCircle, ArrowLeft, Ban } from "lucide-react";
-
-interface PreviewPost {
-  id: string;
-  post_type: string;
-  scheduled_at: string;
-  media_items: { id: string; type: string; thumbnail_url?: string; original_url?: string; selected?: boolean }[];
-  post_text: string;
-  source_urls: string[];
-  platform: string;
-}
+import type { PreviewPost, PostType } from "./types";
+import { POST_TYPES, TYPE_LABELS, TYPE_BG, toPublishPost } from "./types";
 
 interface Step3Props {
   posts: PreviewPost[];
@@ -24,11 +16,16 @@ interface Step3Props {
 
 function Step3Preview({ posts, onPostsChange, onBack, onDone }: Step3Props) {
   const publish = usePublish();
+  const postTexts = usePostTexts();
   const cancelTask = useCancelTask();
   const { data: settings } = useSettings();
   const { addToast } = useToast();
   const [taskId, setTaskId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [textsBusy, setTextsBusy] = useState(false);
+  // Общий тип подсвечивается, только когда все посты одного типа; при смешанных — ни один
+  const commonType =
+    posts.length > 0 && posts.every((p) => p.post_type === posts[0].post_type) ? posts[0].post_type : null;
   const taskStatus = useTaskStatus(taskId);
 
   // Владелец стены: посты выходят от группы, поэтому owner_id = -{group_id}
@@ -38,13 +35,43 @@ function Step3Preview({ posts, onPostsChange, onBack, onDone }: Step3Props) {
     if (submitting) return;
     setSubmitting(true);
     try {
-      const result = await publish.mutateAsync({ posts });
+      const result = await publish.mutateAsync({ posts: posts.map(toPublishPost) });
       setTaskId(result.task_id);
       addToast({ title: "Публикация начата", description: `Задача: ${result.task_id}`, variant: "success" });
     } catch (err) {
       addToast({ title: "Ошибка", description: extractApiError(err), variant: "destructive" });
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const applyType = async (type: PostType, onlyId?: string) => {
+    const targets = posts.filter((p) => (!onlyId || p.id === onlyId) && p.post_type !== type);
+    if (targets.length === 0) return;
+    setTextsBusy(true);
+    try {
+      const result = await postTexts.mutateAsync({
+        posts: targets.map((p) => ({ post_type: type, media_items: p.media_items, source_urls: p.source_urls })),
+      });
+      const textsById = new Map<string, (typeof result.posts)[number]>();
+      targets.forEach((p, i) => textsById.set(p.id, result.posts[i]));
+      onPostsChange(
+        posts.map((p) => {
+          const t = textsById.get(p.id);
+          return t
+            ? { ...p, post_type: type, vk_text: t.vk_text, tg_text: t.tg_text, tg_link_url: t.tg_link_url, author_name: t.author_name }
+            : p;
+        })
+      );
+      addToast({
+        title: onlyId ? `Тип поста изменён на «${TYPE_LABELS[type]}»` : `Тип всех постов: ${TYPE_LABELS[type]}`,
+        description: "Тексты пересобраны заново, ручные правки текста сброшены",
+        variant: "default",
+      });
+    } catch (err) {
+      addToast({ title: "Ошибка", description: extractApiError(err), variant: "destructive" });
+    } finally {
+      setTextsBusy(false);
     }
   };
 
@@ -181,9 +208,34 @@ function Step3Preview({ posts, onPostsChange, onBack, onDone }: Step3Props) {
       <div>
         <h2 className="text-lg font-semibold mb-1">Предпросмотр</h2>
         <p className="text-sm text-muted-foreground">
-          Проверьте посты перед публикацией. Можно редактировать текст и порядок.
+          Проверьте посты перед публикацией. Тип поста, тексты и порядок можно изменить.
         </p>
       </div>
+
+      {posts.length > 0 && (
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-sm text-muted-foreground">Тип всех постов:</span>
+            {POST_TYPES.map((t) => (
+              <button
+                key={t}
+                onClick={() => applyType(t)}
+                disabled={textsBusy || isRunning || submitting}
+                className={`px-3 py-1 rounded-md text-sm font-medium border transition-colors ${
+                  commonType === t
+                    ? `${TYPE_BG[t]} text-white border-transparent`
+                    : "bg-secondary text-muted-foreground border-border hover:bg-muted"
+                }`}
+              >
+                {TYPE_LABELS[t]}
+              </button>
+            ))}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Меняет тип и тексты всех постов сразу. Тип отдельного поста можно поменять на его карточке.
+          </p>
+        </div>
+      )}
 
       <div className="space-y-4">
         {posts.map((post, i) => (
@@ -196,6 +248,8 @@ function Step3Preview({ posts, onPostsChange, onBack, onDone }: Step3Props) {
             onRemove={removePost}
             onMoveUp={moveUp}
             onMoveDown={moveDown}
+            onTypeChange={(id, t) => applyType(t, id)}
+            disabled={textsBusy || isRunning || submitting}
           />
         ))}
       </div>

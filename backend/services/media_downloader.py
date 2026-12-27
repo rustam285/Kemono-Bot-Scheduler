@@ -31,6 +31,24 @@ LOCAL_UPLOAD_DIR = DATA_DIR / "uploads"
 
 TWITTER_DOMAINS = {"twitter.com", "x.com", "t.co"}
 TIKTOK_DOMAINS = {"tiktok.com", "vm.tiktok.com"}
+# Ссылка на твит: x.com / twitter.com и зеркала fxTwitter, VXTwitter, FixUpX
+X_LINK_PATTERN = re.compile(
+    r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com)/"
+    r"([a-zA-Z0-9_]+)/status/(\d+)(?:/(?:photo|video)/\d+)?(?:\?[^\s]*)?",
+    re.IGNORECASE,
+)
+# В отображаемом имени автора отрезаем «хвосты» после 🔜 / ▶ (включая ▶︎ и ▶️)
+NAME_CUTOFF_PATTERN = re.compile(r"(?:🔜|▶).*$", re.DOTALL)
+TWITTER_API_UA = (
+    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/126.0.0.0 Mobile Safari/537.36"
+)
+FX_API_BASE = "https://api.fxtwitter.com"
+VX_API_BASE = "https://api.vxtwitter.com"
+TWITTER_API_TIMEOUT = 15      # секунд на один запрос к fx/vx-API
+TWITTER_API_RETRIES = 3
+TWITTER_API_RETRY_DELAYS = [1, 4]   # паузы после 1-й и 2-й попыток
+TWITTER_PAUSE_SECONDS = 1      # пауза между twitter-ссылками (было 3)
 _twitter_lock = asyncio.Lock()
 
 _error_counts: dict[str, list[float]] = {}
@@ -129,6 +147,13 @@ class MediaItem:
     source_url: Optional[str] = None
     selected: bool = True
     source_tool: str = "yt-dlp"
+    # Метаданные твита (заполняет Twitter-ветка extract_media) — для подписи поста
+    source_type: Optional[str] = None
+    source_author_name: Optional[str] = None
+    source_screen_name: Optional[str] = None
+    source_post_url: Optional[str] = None
+    # Варианты того же видео по убыванию bitrate — запас при превышении лимита 50 МБ
+    variants: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -357,6 +382,246 @@ class UnsupportedByTool(Exception):
         super().__init__(f"{tool} does not support {url}")
 
 
+class TwitterApiError(Exception):
+    """fx/vx-API не дал данных твита: сетевая ошибка, таймаут, антибот-защита, твит недоступен или без медиа."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
+def match_twitter_status(url: str) -> Optional[tuple[str, str]]:
+    """(username, tweet_id) для ссылки на твит — x.com, twitter.com и зеркала; иначе None."""
+    matched = X_LINK_PATTERN.search(url or "")
+    if not matched:
+        return None
+    return matched.group(1), matched.group(2)
+
+
+def canonical_tweet_url(url: str) -> Optional[str]:
+    """Канонический https://x.com/{username}/status/{id} для ссылки на твит, иначе None."""
+    matched = match_twitter_status(url)
+    if not matched:
+        return None
+    return f"https://x.com/{matched[0]}/status/{matched[1]}"
+
+
+def tweet_url_from_sources(urls: list[str]) -> Optional[str]:
+    """URL первого твита среди источников поста — по нему подпись в TG ведёт на сам пост."""
+    for url in urls or []:
+        canonical = canonical_tweet_url(str(url))
+        if canonical:
+            return canonical
+    return None
+
+
+def _clean_author_name(name: Any, fallback: str) -> str:
+    cleaned = NAME_CUTOFF_PATTERN.sub("", str(name or "")).strip()
+    return cleaned if cleaned else str(fallback).strip()
+
+
+def _parse_fx_tweet(data: dict[str, Any], username: str, tweet_id: str) -> Optional[dict[str, Any]]:
+    """Ответ fx-API: tweet.author.{screen_name,name}, tweet.media.all (запас: photos + videos)."""
+    tweet = data.get("tweet")
+    if not isinstance(tweet, dict):
+        return None
+    author = tweet.get("author") or {}
+    media_obj = tweet.get("media") or {}
+    raw_items = media_obj.get("all") or []
+    if not raw_items:
+        raw_items = list(media_obj.get("photos") or []) + list(media_obj.get("videos") or [])
+    return _build_tweet_data(
+        raw_items, author.get("name"),
+        str(author.get("screen_name") or username).strip(), tweet_id,
+        photo_types=("photo", "image"),
+    )
+
+
+def _parse_vx_tweet(data: dict[str, Any], username: str, tweet_id: str) -> Optional[dict[str, Any]]:
+    """Ответ vx-API: user_screen_name, user_name, media_extended[] (type: image|photo|video|gif)."""
+    return _build_tweet_data(
+        data.get("media_extended") or [], data.get("user_name"),
+        str(data.get("user_screen_name") or username).strip(), tweet_id,
+        photo_types=("image", "photo"),
+    )
+
+
+def _variant_is_mp4(v: dict[str, Any]) -> bool:
+    """Вариант видео годится только mp4: HLS-плейлист (.m3u8) — текст, скачивать его нельзя."""
+    content_type = str(v.get("content_type") or "")
+    if content_type:
+        return content_type == "video/mp4"
+    return urlparse(str(v.get("url"))).path.lower().endswith(".mp4")
+
+
+def _build_tweet_data(
+    raw_items: Any, author_name_raw: Any, screen_name: str, tweet_id: str, photo_types: tuple[str, ...],
+) -> Optional[dict[str, Any]]:
+    if not screen_name:
+        return None
+    media: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for item in raw_items or []:
+        if not isinstance(item, dict):
+            continue
+        m_type = str(item.get("type") or "").lower()
+        m_url = str(item.get("url") or "")
+        if not m_url or m_url in seen_urls:
+            continue
+        seen_urls.add(m_url)
+        entry = {
+            "url": m_url,
+            "thumbnail_url": str(item.get("thumbnail_url") or ""),
+            "variants": [],
+        }
+        if m_type in photo_types:
+            entry["type"] = "photo"
+        elif m_type in ("video", "gif"):
+            entry["type"] = "video"   # gif отдаётся как mp4
+            entry["variants"] = [
+                str(v.get("url")) for v in sorted(
+                    (v for v in (item.get("variants") or [])
+                     if isinstance(v, dict) and v.get("url") and _variant_is_mp4(v)),
+                    key=lambda v: v.get("bitrate") or 0, reverse=True,
+                )
+            ]
+        else:
+            continue
+        media.append(entry)
+
+    if not media:
+        return None
+    return {
+        "author_name": _clean_author_name(author_name_raw, screen_name),
+        "screen_name": screen_name,
+        "post_url": f"https://x.com/{screen_name}/status/{tweet_id}",
+        "media": media,
+    }
+
+
+def _twimg_thumbnail(url: str) -> str:
+    """Для превью вместо оригинала берём средний размер CDN Twitter."""
+    return url.replace("name=orig", "name=medium") if "name=orig" in url else url
+
+
+def _twitter_media_items(tweet: dict[str, Any], tweet_id: str) -> list[MediaItem]:
+    items: list[MediaItem] = []
+    for i, m in enumerate(tweet["media"]):
+        is_video = m["type"] == "video"
+        url = m["url"]
+        thumbnail = m.get("thumbnail_url") or ""
+        if not is_video:
+            if "format=webp" in url:
+                url = url.replace("format=webp", "format=jpg")
+            thumbnail = thumbnail or _twimg_thumbnail(url)
+        items.append(MediaItem(
+            id=f"tw_{tweet_id}_{i}",
+            type="video" if is_video else "photo",
+            thumbnail_url=thumbnail or url,
+            original_url=url,
+            source_url=tweet["post_url"],
+            selected=True,
+            source_tool="httpx",
+            source_type="twitter",
+            source_author_name=tweet["author_name"],
+            source_screen_name=tweet["screen_name"],
+            source_post_url=tweet["post_url"],
+            variants=list(m.get("variants") or []),
+        ))
+    return items
+
+
+def _domain_degraded(domain: str) -> bool:
+    now = time.time()
+    recent = [t for t in _error_counts.get(domain, []) if now - t < DEGRADED_WINDOW]
+    return len(recent) >= DEGRADED_THRESHOLD
+
+
+async def _twitter_api_get(url: str) -> dict[str, Any]:
+    """JSON из fx/vx-API: браузерный UA, до TWITTER_API_RETRIES попыток с паузами.
+    Если домен уже в degraded-окне — одна попытка, чтобы пачка ссылок не висела на ретраях.
+    Ошибки транспорта, 5xx, 429, 403 и не-JSON пишутся в окно degraded; 403, не-JSON и прочие 4xx
+    (404 — твит недоступен) не повторяются — такие ответы повторами не обходятся."""
+    await _assert_public_http_url(url)
+    domain = _domain_from_url(url)
+    attempts = 1 if _domain_degraded(domain) else TWITTER_API_RETRIES
+    last_error = "нет ответа"
+
+    for attempt in range(attempts):
+        status: Optional[int] = None
+        bad_body = False
+        try:
+            async with httpx.AsyncClient(
+                timeout=TWITTER_API_TIMEOUT,
+                follow_redirects=True,
+                headers={"User-Agent": TWITTER_API_UA, "Accept": "application/json"},
+            ) as client:
+                resp = await client.get(url)
+            status = resp.status_code
+            if status == 200:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    # не-JSON — например, страница Cloudflare «Just a moment...» или HTML vx-API
+                    last_error = "не-JSON ответ (антибот-защита или твит недоступен)"
+                    bad_body = True
+                else:
+                    if isinstance(data, dict):
+                        logger.info("extract.twitter_api_ok", api=domain, attempt=attempt + 1)
+                        return data
+                    last_error = "неожиданный формат JSON"
+                    bad_body = True
+            else:
+                last_error = f"HTTP {status}"
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            last_error = type(exc).__name__[:100]
+
+        if status is None or status >= 500 or status == 429:
+            _record_error(domain)
+        elif status == 403 or bad_body:
+            # Cloudflare-challenge и HTML вместо JSON повторами не обходятся —
+            # пишем в degraded и сразу выходим
+            _record_error(domain)
+            break
+        elif 400 <= status < 500:
+            break  # повторять бессмысленно
+
+        if attempt < attempts - 1:
+            await asyncio.sleep(TWITTER_API_RETRY_DELAYS[min(attempt, len(TWITTER_API_RETRY_DELAYS) - 1)])
+
+    logger.warning("extract.twitter_api_error", api=domain, url=url[:100], error=last_error)
+    raise TwitterApiError(last_error)
+
+
+async def _fetch_tweet_data(username: str, tweet_id: str) -> dict[str, Any]:
+    """Данные твита: fx-API, при неудаче — vx-API.
+    Возвращает {author_name, screen_name, post_url, media: [{type, url, thumbnail_url, variants}]};
+    если ни один источник не дал медиа — TwitterApiError с причинами по обоим."""
+    reasons: list[str] = []
+    for api_name, base, parse in (
+        ("fx", FX_API_BASE, _parse_fx_tweet),
+        ("vx", VX_API_BASE, _parse_vx_tweet),
+    ):
+        try:
+            data = await _twitter_api_get(f"{base}/{username}/status/{tweet_id}")
+        except (TwitterApiError, UnsafeUrlError) as exc:
+            reasons.append(f"{api_name}: {exc}")
+            continue
+        tweet = parse(data, username, tweet_id)
+        if tweet:
+            return tweet
+        reasons.append(f"{api_name}: твит без медиа")
+    raise TwitterApiError("Не удалось извлечь медиа из твита (" + "; ".join(reasons) + ")")
+
+
+async def _extract_twitter_api(url: str, matched: tuple[str, str]) -> list[MediaItem]:
+    username, tweet_id = matched
+    tweet = await _fetch_tweet_data(username, tweet_id)
+    items = _twitter_media_items(tweet, tweet_id)
+    logger.info("extract.twitter.success", url=url[:100], count=len(items))
+    return items
+
+
 async def extract_media(url: str) -> ExtractResult:
     settings = await get_settings()
     timeout = settings.get("ytdlp_timeout_seconds", 30)
@@ -371,6 +636,18 @@ async def extract_media(url: str) -> ExtractResult:
         result.error = f"Ссылка отклонена: {exc}"
         return result
 
+    matched = match_twitter_status(url)
+    if matched:
+        # Твиты — через fx/vx-API (без cookies и внешних CLI); все twitter-ссылки по одной
+        async with _twitter_lock:
+            try:
+                result.media_items = await _extract_twitter_api(url, matched)
+            except TwitterApiError as exc:
+                result.error = str(exc)
+            await asyncio.sleep(TWITTER_PAUSE_SECONDS)
+        return result
+
+    # Прочие twitter-ссылки (t.co, профили) — прежний путь через gallery-dl/yt-dlp
     if is_twitter_url(url):
         async with _twitter_lock:
             try:
@@ -391,7 +668,7 @@ async def extract_media(url: str) -> ExtractResult:
             if not result.media_items:
                 result.error = "Не удалось извлечь медиа из Twitter"
 
-            await asyncio.sleep(3)
+            await asyncio.sleep(TWITTER_PAUSE_SECONDS)
             return result
 
     try:
@@ -495,8 +772,11 @@ async def download_media_file(
             if size_mb > 50:
                 logger.info("download.too_large_for_tg", url=url, size_mb=round(size_mb, 1))
                 result.unlink(missing_ok=True)
-                re_url = media_item.source_url or url
-                result = await _download_ytdlp_quality_limited(re_url, filepath, timeout, max_size_mb)
+                # Сначала — более лёгкие варианты того же видео из ответа fx-API (без yt-dlp и cookies)
+                result = await _download_twitter_variant(media_item, filepath, timeout)
+                if result is None:
+                    re_url = media_item.source_url or url
+                    result = await _download_ytdlp_quality_limited(re_url, filepath, timeout, max_size_mb)
         if result:
             return result
 
@@ -509,6 +789,8 @@ async def download_media_file(
 
 
 def _guess_extension(url: str, media_type: str) -> str:
+    if "format=png" in url.lower():
+        return ".png"
     for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".mov", ".webm"):
         if ext in url.lower():
             return ext
@@ -569,6 +851,23 @@ async def _download_ytdlp_quality_limited(url: str, filepath: Path, timeout: int
             logger.error("download.ytdlp.quality_timeout", url=url, height=height)
 
     logger.warning("download.ytdlp.quality_all_failed", url=url)
+    return None
+
+
+async def _download_twitter_variant(media_item: MediaItem, filepath: Path, timeout: int) -> Optional[Path]:
+    """Варианты видео из ответа fx-API по убыванию bitrate — берём первый, влезающий в 50 МБ."""
+    for variant in media_item.variants or []:
+        if not variant or variant == media_item.original_url:
+            continue
+        try:
+            await _assert_public_http_url(variant)
+        except UnsafeUrlError as exc:
+            logger.warning("download.variant_url_rejected", url=variant[:100], error=str(exc))
+            continue
+        result = await _download_httpx(variant, filepath, timeout, 50)
+        if result:
+            logger.info("download.twitter_variant_ok", url=variant[:100])
+            return result
     return None
 
 

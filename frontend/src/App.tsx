@@ -50,8 +50,9 @@ function App() {
 
             <main className="flex-1 p-4 md:p-6 pb-24 md:pb-6 min-h-[calc(100vh-57px)]">
               <Routes>
-                <Route path="/" element={<Navigate to="/create/art" replace />} />
-                <Route path="/create/:type" element={<CreatePost />} />
+                <Route path="/" element={<Navigate to="/create" replace />} />
+                <Route path="/create" element={<CreatePost />} />
+                <Route path="/create/*" element={<Navigate to="/create" replace />} />
                 <Route path="/posts/calendar" element={<Calendar />} />
                 <Route path="/posts/no-media" element={<NoMedia />} />
                 <Route path="/settings" element={<Settings />} />
@@ -62,7 +63,7 @@ function App() {
           {/* Mobile bottom nav */}
           <nav className="fixed bottom-0 left-0 right-0 bg-card border-t border-border flex justify-around items-center py-2 px-2 z-30 md:hidden"
             style={{ paddingBottom: "env(safe-area-inset-bottom, 0px)" }}>
-            <BottomNavItem to="/create/art" icon={<Plus className="w-5 h-5" />} label="Создать" />
+            <BottomNavItem to="/create" icon={<Plus className="w-5 h-5" />} label="Создать" />
             <BottomNavItem to="/posts/calendar" icon={<CalendarDays className="w-5 h-5" />} label="Посты" />
             <BottomNavItem to="/posts/no-media" icon={<AlertTriangle className="w-5 h-5" />} label="Без медиа" />
             <BottomNavItem to="/settings" icon={<Settings2 className="w-5 h-5" />} label="Настройки" />
@@ -77,9 +78,7 @@ function SidebarContent() {
   return (
     <>
       <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider px-3 py-2">Создать</p>
-      <NavItem to="/create/art" label="Art" color="bg-art" />
-      <NavItem to="/create/fursuit" label="Fursuit" color="bg-fursuit" />
-      <NavItem to="/create/video" label="Video" color="bg-video" />
+      <NavItem to="/create" label="Создать пост" />
       <div className="my-2 border-t border-border" />
       <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider px-3 py-2">Посты</p>
       <NavItem to="/posts/calendar" label="Все посты" icon="📅" />

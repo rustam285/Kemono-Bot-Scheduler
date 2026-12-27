@@ -9,6 +9,11 @@ interface MediaItem {
   original_url?: string;
   selected?: boolean;
   source_tool?: string;
+  source_type?: string;
+  source_author_name?: string;
+  source_screen_name?: string;
+  source_post_url?: string;
+  variants?: string[];
 }
 
 interface MediaCardProps {

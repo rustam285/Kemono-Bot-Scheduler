@@ -14,7 +14,7 @@ import structlog
 
 from config import VK_MAX_SLOT_ATTEMPTS, VK_SLOT_DELAY_SECONDS
 from services.media_downloader import cleanup_old_temp_dirs, download_media_file
-from services.scheduler import invalidate_cache
+from services.scheduler import invalidate_cache, resolve_tweet_link, POST_TYPES
 from services.settings_store import get_settings
 from services.supabase_client import insert_scheduled_post, record_used_url
 from services.sync_cache import invalidate_sync_cache
@@ -57,9 +57,13 @@ async def publish_processor(task: Task) -> None:
         post_id = post_data.get("id", "")
         source_urls = post_data.get("source_urls", [])
         media_items = post_data.get("media_items", [])
-        post_text = post_data.get("post_text", "")
+        # Тексты платформ; если vk_text/tg_text не присланы (старый клиент) — общий post_text.
+        # Переводы строк нормализуем сразу: в TG должно уйти ровно то, что попадёт в БД
+        post_text = _normalize_newlines(post_data.get("post_text", ""))
+        vk_text_in = _normalize_newlines(post_data.get("vk_text") if post_data.get("vk_text") is not None else post_text)
+        tg_text_in = _normalize_newlines(post_data.get("tg_text") if post_data.get("tg_text") is not None else post_text)
         scheduled_at = post_data.get("scheduled_at")
-        post_type = post_data.get("post_type", "art")
+        post_type = post_data.get("post_type", "fursuit")
         platform = post_data.get("platform", "vk")
         retry_count = post_data.get("_retry", 0)
 
@@ -76,7 +80,9 @@ async def publish_processor(task: Task) -> None:
         # Ранние ошибки: публиковать нечего — сразу отмечаем пост ошибкой,
         # не имитируя успешную публикацию
         early_error = None
-        if not do_vk and not do_tg:
+        if post_type not in POST_TYPES:
+            early_error = f"Недопустимый тип поста «{post_type}» (допустимо: art, fursuit, video)"
+        elif not do_vk and not do_tg:
             early_error = "Нет настроенных платформ: задайте VK group/owner ID или TG-канал в настройках"
         elif not scheduled_at:
             early_error = "Пост без даты публикации: не хватило свободных слотов"
@@ -87,16 +93,18 @@ async def publish_processor(task: Task) -> None:
                 if result_entry:
                     result_entry.status = "error"
                     result_entry.error = early_error
-            await insert_scheduled_post({
-                "post_type": post_type,
-                "scheduled_at": scheduled_at,
-                "source_urls": source_urls,
-                "post_text": post_text,
-                "has_media": False,
-                "status": "error",
-                "error_message": early_error,
-                "platform": platform,
-            })
+            if post_type in POST_TYPES:
+                # Запись с невалидным типом БД не примет (CHECK) — такой пост помечаем только в задаче
+                await insert_scheduled_post({
+                    "post_type": post_type,
+                    "scheduled_at": scheduled_at,
+                    "source_urls": source_urls,
+                    "post_text": post_text,
+                    "has_media": False,
+                    "status": "error",
+                    "error_message": early_error,
+                    "platform": platform,
+                })
             finished += 1
             async with task._lock:
                 task.progress.current = finished
@@ -111,11 +119,12 @@ async def publish_processor(task: Task) -> None:
             task.progress.current = finished
             task.progress.stage = TaskStage.DOWNLOADING_MEDIA
 
-        vk_text = post_text
-        if do_vk and source_urls and not is_local_only:
+        vk_text = vk_text_in
+        # Сокращаем ссылку, только если она вообще есть в тексте (у Twitter-постов строки Source нет)
+        if do_vk and source_urls and not is_local_only and source_urls[0] in vk_text:
             short_url = await get_short_link(source_urls[0])
             if short_url:
-                vk_text = post_text.replace(source_urls[0], short_url, 1)
+                vk_text = vk_text.replace(source_urls[0], short_url, 1)
 
         if is_local_only:
             vk_text = re.sub(r"Source:\s*local:[^\n]*", "", vk_text).strip()
@@ -273,7 +282,7 @@ async def publish_processor(task: Task) -> None:
             try:
                 from services import telegram_api
 
-                tg_text = post_text
+                tg_text = tg_text_in
                 if is_local_only:
                     tg_text = re.sub(r"Source:\s*local:[^\n]*", "", tg_text).strip()
                     tg_text = re.sub(r"\n{3,}", "\n\n", tg_text)
@@ -289,6 +298,7 @@ async def publish_processor(task: Task) -> None:
                     text=tg_text,
                     media_files=downloaded_files,
                     schedule_dt=schedule_dt,
+                    link_url=resolve_tweet_link(media_items, source_urls),
                 )
                 tg_message_ids = tg_ids
                 logger.info("publish.tg_post_created", post_id=post_id, tg_ids=tg_ids)
@@ -349,7 +359,7 @@ async def publish_processor(task: Task) -> None:
                     "scheduled_at": scheduled_at,
                     "source_urls": source_urls,
                     "media_attachments": vk_attachments_data,
-                    "post_text": post_text,
+                    "post_text": vk_text_in,
                     "has_media": len(downloaded_files) > 0,
                     "status": "scheduled",
                     "platform": "vk",
@@ -362,7 +372,7 @@ async def publish_processor(task: Task) -> None:
                     "post_type": post_type,
                     "scheduled_at": scheduled_at,
                     "source_urls": source_urls,
-                    "post_text": post_text,
+                    "post_text": tg_text_in,
                     "has_media": len(downloaded_files) > 0,
                     "status": "scheduled",
                     "platform": "tg",
@@ -380,7 +390,7 @@ async def publish_processor(task: Task) -> None:
                     "scheduled_at": scheduled_at,
                     "source_urls": source_urls,
                     "media_attachments": vk_attachments_data,
-                    "post_text": post_text,
+                    "post_text": vk_text_in if do_vk else tg_text_in,
                     "has_media": len(downloaded_files) > 0,
                     "status": "scheduled",
                     "platform": platform,
@@ -415,6 +425,11 @@ async def publish_processor(task: Task) -> None:
     await cleanup_old_temp_dirs()
 
 
+def _normalize_newlines(text: str) -> str:
+    """Единый вид переводов строк: в TG уходит ровно то, что пишется в БД."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 async def download_media_file_from_dict(
     mi: dict[str, Any],
     task_id: str,
@@ -430,6 +445,11 @@ async def download_media_file_from_dict(
         source_url=mi.get("source_url"),
         selected=mi.get("selected", True),
         source_tool=mi.get("source_tool", "yt-dlp"),
+        variants=mi.get("variants") or [],
+        source_type=mi.get("source_type"),
+        source_author_name=mi.get("source_author_name"),
+        source_screen_name=mi.get("source_screen_name"),
+        source_post_url=mi.get("source_post_url"),
     )
 
     return await download_media_file(media_item, task_id, max_size_mb)

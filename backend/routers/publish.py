@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from services.publisher import publish_processor
-from services.scheduler import generate_preview
+from services.scheduler import generate_preview, build_post_texts, POST_TYPES
 from services.task_store import create_task, run_task
 from config import MAX_MEDIA_PER_POST
 
@@ -17,11 +17,12 @@ router = APIRouter(tags=["publish"])
 class PostGroup(BaseModel):
     source_urls: list[str] = []
     media_item_ids: list[str] = []
+    media_items: list[dict] = []
 
 
 class PreviewRequest(BaseModel):
     post_groups: list[PostGroup]
-    post_type: str = Field(..., pattern="^(art|fursuit|video)$")
+    post_type: str = Field("fursuit", pattern="^(art|fursuit|video)$")
     start_date: str
     time_slots: list[str]
     timezone: str
@@ -35,6 +36,10 @@ class PreviewPostResponse(BaseModel):
     scheduled_at: Optional[str] = None
     media_item_ids: list[str] = []
     post_text: str = ""
+    vk_text: str = ""
+    tg_text: str = ""
+    tg_link_url: Optional[str] = None
+    author_name: Optional[str] = None
     source_urls: list[str] = []
     platform: str = "vk"
 
@@ -79,6 +84,10 @@ async def preview_endpoint(body: PreviewRequest):
             scheduled_at=p["scheduled_at"],
             media_item_ids=p["media_item_ids"],
             post_text=p["post_text"],
+            vk_text=p["vk_text"],
+            tg_text=p["tg_text"],
+            tg_link_url=p["tg_link_url"],
+            author_name=p["author_name"],
             source_urls=p["source_urls"],
             platform=p.get("platform", "vk"),
         )
@@ -88,12 +97,50 @@ async def preview_endpoint(body: PreviewRequest):
     return PreviewResponse(session_key=session_key, posts=post_responses)
 
 
+class PostTextRequestItem(BaseModel):
+    post_type: str
+    media_items: list[dict] = []
+    source_urls: list[str] = []
+
+
+class PostTextsRequest(BaseModel):
+    posts: list[PostTextRequestItem]
+
+
+class PostTextsResponseItem(BaseModel):
+    vk_text: str
+    tg_text: str
+    tg_link_url: Optional[str] = None
+    author_name: Optional[str] = None
+
+
+class PostTextsResponse(BaseModel):
+    posts: list[PostTextsResponseItem]
+
+
+@router.post("/post-texts", response_model=PostTextsResponse)
+async def post_texts_endpoint(body: PostTextsRequest):
+    """Пересборка текстов при смене типа поста на Шаге 3 — без сети и без пересчёта слотов."""
+    posts = []
+    for i, item in enumerate(body.posts):
+        if item.post_type not in POST_TYPES:
+            raise HTTPException(
+                400,
+                f"Пост {i + 1}: недопустимый тип «{item.post_type}» (допустимо: art, fursuit, video)",
+            )
+        texts = build_post_texts(item.post_type, item.media_items, item.source_urls)
+        posts.append(PostTextsResponseItem(**texts))
+    return PostTextsResponse(posts=posts)
+
+
 class PublishPostItem(BaseModel):
     id: str
-    post_type: str = "art"
+    post_type: str = "fursuit"
     scheduled_at: Optional[str] = None
     media_items: list[dict] = []
     post_text: str = ""
+    vk_text: Optional[str] = None
+    tg_text: Optional[str] = None
     source_urls: list[str] = []
     platform: str = Field("vk", pattern="^(vk|tg|both)$")
 

@@ -1,28 +1,13 @@
 import { useState, useCallback } from "react";
-import { useParams, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { Step1Sources, type SourceItem } from "./Step1Sources";
 import { Step2Schedule } from "./Step2Schedule";
 import { Step3Preview } from "./Step3Preview";
-import { Badge } from "@/components/ui/badge";
 import type { MediaItem } from "@/components/MediaCard/MediaCard";
-
-interface PreviewPost {
-  id: string;
-  post_type: string;
-  scheduled_at: string;
-  media_items: MediaItem[];
-  post_text: string;
-  source_urls: string[];
-  platform: string;
-}
-
-const TYPE_LABELS: Record<string, string> = { art: "Art", fursuit: "Fursuit", video: "Video" };
-const TYPE_VARIANT: Record<string, "art" | "fursuit" | "video"> = { art: "art", fursuit: "fursuit", video: "video" };
+import type { PreviewPost, Platform } from "./types";
 
 function CreatePost() {
-  const { type } = useParams<{ type: string }>();
   const navigate = useNavigate();
-  const postType = type || "art";
 
   const [step, setStep] = useState(1);
   const [sources, setSources] = useState<SourceItem[]>([]);
@@ -62,8 +47,12 @@ function CreatePost() {
       post_type: p.post_type,
       scheduled_at: p.scheduled_at,
       post_text: p.post_text,
+      vk_text: p.vk_text,
+      tg_text: p.tg_text,
+      tg_link_url: p.tg_link_url ?? null,
+      author_name: p.author_name,
       source_urls: p.source_urls,
-      platform: p.platform || "vk",
+      platform: (p.platform || "vk") as Platform,
       media_items: (p.media_item_ids || []).map((id: string) => mediaMap.get(id)).filter(Boolean) as MediaItem[],
     }));
     setPreviewPosts(mapped);
@@ -87,12 +76,7 @@ function CreatePost() {
 
   return (
     <div className="max-w-4xl mx-auto">
-      <div className="flex items-center gap-3 mb-6">
-        <h1 className="text-2xl font-bold">Создать пост</h1>
-        <Badge variant={TYPE_VARIANT[postType] || "default"} className="text-sm">
-          {TYPE_LABELS[postType] || postType}
-        </Badge>
-      </div>
+      <h1 className="text-2xl font-bold mb-6">Создать пост</h1>
 
       <div className="flex items-center gap-1 sm:gap-2 mb-6 sm:mb-8 overflow-x-auto">
         {[1, 2, 3].map((s) => (
@@ -125,7 +109,7 @@ function CreatePost() {
         <Step2Schedule
           sources={sources}
           localFiles={localFiles}
-          postType={postType}
+          getMediaMap={allMediaMap}
           startDate={startDate}
           timeSlots={timeSlots}
           timezone={timezone}

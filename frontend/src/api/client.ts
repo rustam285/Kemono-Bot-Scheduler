@@ -78,6 +78,12 @@ export function useExtract() {
   });
 }
 
+export function usePostTexts() {
+  return useMutation({
+    mutationFn: (data: Record<string, unknown>) => api.post("/post-texts", data).then((r) => r.data),
+  });
+}
+
 export function usePreview() {
   return useMutation({
     mutationFn: (data: Record<string, unknown>) => api.post("/preview", data).then((r) => r.data),
